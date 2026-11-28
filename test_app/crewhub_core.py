@@ -100,6 +100,8 @@ DEFAULT_SETTINGS = {
                                      # кожних N хв, і пауза лише після ~2N хв без жодної ознаки (з останньої ознаки)
     "browser_phone_grace_minutes": "10",  # браузер на телефоні без застосунку (напр. iPhone): у кишені сторінка засинає
                                      # і мовчить; пауза — лише після стількох хвилин тиші (і з останнього пінгу)
+    "nat_grace_minutes": "45",       # 17.22: телефон за другим роутером/NAT (спільний MAC) — сервер не бачить його сам; поки
+                                     # роутер живий, пауза лише після стількох хвилин тиші (і все одно з останнього пінгу)
     "silence_forgive_minutes": "45",  # застосунок «мовчав» (телефон спав), але знову озвався з робочого Wi-Fi —
                                      # цей час рахується. Лише для застосунку: браузер не спить
     "wifi_loss_action": "pause",     # pause | close
@@ -160,6 +162,7 @@ SETTING_RULES = {
     "wifi_grace_minutes": ("int", 1, 120, "Допустима втрата Wi-Fi"),
     "sleep_grace_minutes": ("int", 1, 240, "Допустима тиша застосунку"),
     "browser_phone_grace_minutes": ("int", 0, 120, "Допустима тиша браузера на телефоні"),
+    "nat_grace_minutes": ("int", 0, 240, "Допустима тиша телефона за другим роутером (NAT)"),
     "soft_check_minutes": ("int", 0, 60, "М'який облік: перевірка раз на N хв"),
     "silence_forgive_minutes": ("int", 0, 240, "Поблажка за сон телефона"),
     "wifi_loss_action": ("choice", ("pause", "close"), "Дія при втраті Wi-Fi"),
@@ -282,7 +285,9 @@ EVENTS = {"start": "Почав зміну", "stop": "Закрив зміну", "
           "login_failed": "Невдалий вхід", "brute_force": "Підбір пароля", "account_hopping": "Вхід у різні акаунти",
           "blocked_device": "Заблокований пристрій", "phone_verified": "Номер підтверджено в WhatsApp",
           "shared_mac": "Спільний MAC: кілька телефонів", "mac_changed": "Телефон змінив адресу Wi-Fi (MAC)",
-          "phone_verified_tg": "Номер підтверджено в Telegram", "network_downtime": "Роутер не працював: мережа впала"}
+          "phone_verified_tg": "Номер підтверджено в Telegram", "network_downtime": "Роутер не працював: мережа впала",
+          "presence_kept": "Зміну втримала ознака присутності", "presence_wake": "Push «прокинься» на телефон",
+          "on_duty_set": "Керівник: працівник на роботі", "on_duty_unset": "Керівник зняв «на роботі»"}
 # Підозрілі входи й зміни (див. foreign_device): у журналі червоні, рахуються в «Безпека сьогодні».
 # 17.11: підбір пароля, вхід у різні акаунти з одного пристрою, спроба із заблокованого пристрою
 SUSPICIOUS_EVENTS = ("login_other_device", "login_new_device", "shift_other_device", "shift_new_device",
@@ -661,6 +666,9 @@ def init_db(seed=True):
     if "bg_ok" not in [r[1] for r in conn.execute("pragma table_info(shifts)")]:
         # 1 = застосунок працює без обмежень батареї і пінгує щохвилини навіть у сні: тиша = справжня втрата Wi-Fi
         conn.execute("alter table shifts add column bg_ok integer not null default 0")
+    for c in ("confirmed_by", "confirmed_at", "confirmed_until"):
+        if c not in scols:  # галочка «Працівник на роботі» (17.22): хто й коли поставив, до котрої зміна йде без перевірки зв'язку
+            conn.execute(f"alter table shifts add column {c} integer")
     # Відбиток пристрою і MAC (версія 17): сервер упізнає «свій» телефон людини, навіть якщо браузер очистили
     for table in ("devices", "remember_tokens"):
         tcols = [r[1] for r in conn.execute(f"pragma table_info({table})")]
@@ -964,7 +972,8 @@ def auto_dayoffs(conn, month_first, actor):
     first, last = month_range(month_first.strftime("%Y-%m"))
     days, d = [], max(first, date.today() + timedelta(days=1))
     while d <= last:
-        days.append(d)
+        if d.weekday() < 5:  # лише будні (17.22)
+            days.append(d)
         d += timedelta(days=1)
     per_day = setting_int("dayoff_per_day", conn)
     taken = {x: len(conn.execute("select 1 from requests where type = 'day_off' and status = 'approved' and starts_on <= ? and ends_on >= ?",
@@ -2424,6 +2433,11 @@ def dayoff_full_days(conn, user_id, d_from, d_to):
 def dayoff_limit_error(conn, user_id, d_from, d_to=None, except_rid=0):
     """Ліміти дей-оффів: не більше N людей в один день і M дей-оффів на людину за місяць. Текст помилки або None."""
     d_to = d_to or d_from
+    d = d_from
+    while d <= d_to:  # 17.22: дей-офф — лише в будні
+        if d.weekday() >= 5:
+            return f"На {d:%d.%m} (вихідний) дей-офф не ставиться: оберіть будній день (пн–пт)"
+        d += timedelta(days=1)
     per_day, per_month = setting_int("dayoff_per_day", conn), setting_int("dayoff_per_month", conn)
     if per_day:
         for d in dayoff_full_days(conn, user_id, d_from, d_to):
@@ -2675,7 +2689,7 @@ def clock_action(conn, user, action, ip, device=None, kind=None, extra=None):
     if action == "left":
         # Телефон вийшов з робочого Wi-Fi (застосунок повідомляє через мобільний інтернет): пауза з цієї миті
         since = (_away(conn, shift, t, extra) if shift else None) or t
-        if shift and shift["status"] == "active" and not keep:
+        if shift and shift["status"] == "active" and not keep and not on_duty(shift):  # «на роботі» — без паузи (17.22)
             start_wifi_pause(conn, shift, max(since, shift["started_at"]), "left", ip)
         return state()
 
@@ -2722,8 +2736,8 @@ def clock_action(conn, user, action, ip, device=None, kind=None, extra=None):
         if not same_net:
             # Пінг з іншої мережі (зміна прив'язана до своєї точки, IP поза нею або підмінений)
             log_clock(conn, user["id"], shift["id"], "heartbeat_foreign_ip", ip, None, False, device)
-            if shift["status"] == "active" and not keep:
-                # Людина точно не на своїй точці: пауза з останнього пінгу з точки
+            if shift["status"] == "active" and not keep and not on_duty(shift):
+                # Людина точно не на своїй точці: пауза з останнього пінгу з точки («на роботі» — керівник каже інше)
                 start_wifi_pause(conn, shift, shift["last_seen_at"], "left", ip)
             return state()
         if device:
@@ -2756,7 +2770,7 @@ def clock_action(conn, user, action, ip, device=None, kind=None, extra=None):
                     notify(conn, user["id"], "Зміну відновлено", "Ви знову в робочій мережі")
                     notify_staff(conn, "Wi-Fi відновлено", f"{user['full_name']} знову на точці")
             conn.execute("update shifts set status = 'active' where id = ?", (shift["id"],))
-        elif away and shift["status"] == "active" and t - away >= 60 and not keep:
+        elif away and shift["status"] == "active" and t - away >= 60 and not keep and not on_duty(shift):
             # Вийшов і повернувся, поки сервер чекав: відсутність — неоплачувана перерва
             conn.execute("insert into breaks(shift_id, kind, is_paid, rate_pct, started_at, ended_at, reason)"
                          " values (?, 'wifi_loss', 0, 0, ?, ?, 'left')", (shift["id"], away, t))
@@ -2834,7 +2848,7 @@ def restore_after_outage(conn, start, end, cause="server"):
     # Активна зміна = фонова перевірка вважала телефон на зв'язку (застосунок у сні пінгує раз на 5–15 хв)
     quiet = max(setting_int("sleep_grace_minutes", conn), setting_int("wifi_grace_minutes", conn)) * 60
     rows = conn.execute("select s.*, u.full_name from shifts s join users u on u.id = s.user_id where s.status = 'active'"
-                        " and s.power_lost_at is null and s.last_seen_at >= ?", (start - quiet,)).fetchall()
+                        " and s.power_lost_at is null and s.last_seen_at >= ? and s.confirmed_until is null", (start - quiet,)).fetchall()
     hm = lambda x: f"{datetime.fromtimestamp(x):%H:%M}"  # noqa: E731
     span = f"{hm(start)}–{hm(end)} ({fmt_dur(end - start)})"
     for s in rows:
@@ -2885,6 +2899,8 @@ def pause_deadline(conn, b, user_id, shift_start, outage_end, pause_limit, after
     # Пауза через відключення світла: чекаємо від появи світла, а не від початку відключення —
     # інакше довге відключення одразу закрило б зміну людині, яка нікуди не йшла
     since = max(b["started_at"], outage_end) if b["reason"] == "outage" else b["started_at"]
+    if b["reason"] == "nat":  # телефон за NAT (17.22): чекали nat_grace_minutes, лише тоді поставили паузу
+        since = b["started_at"] + setting_int("nat_grace_minutes", conn) * 60
     return ended, since + limit
 
 
@@ -2901,12 +2917,133 @@ def pause_close_note(conn, s):
     return f"зв'язку з робочим Wi-Fi немає з {hm(b['started_at'])} — сервер закриє зміну о {hm(at)}, оплата до {hm(b['started_at'])}"
 
 
+# --- Інші ознаки присутності перед паузою (17.22) ---------------------------------------------------------------
+# Зміна мовчить (браузер заснув, перевірка за MAC не вдається — напр., телефон за другим роутером/NAT). Перш ніж
+# поставити паузу, сервер дивиться, чи є інша СПРАВЖНЯ ознака людини, а не вигадує присутність:
+#   1) запит з будь-якої сторінки чи API з її сесії, з того ж пристрою, з мережі точки — свіжіший за останній пінг;
+#   2) телефон за NAT: сам телефон за роутером сервер не бачить (у таблиці сусідів лише MAC роутера, і на стук відповідає
+#      роутер, а не телефон). Тож лише якщо роутер живий (відповів на стук) — довший пільговий час nat_grace_minutes
+#      від останнього запиту з кодом пристрою зміни. Роутер мовчить — ознаки немає;
+#   3) Web Push (якщо людина ввімкнула сповіщення): «прокинься» — service worker телефона сам шле пінг; він дійде, лише
+#      якщо телефон у мережі точки (сервер у локальній мережі), і тоді це звичайний пінг з робочого Wi-Fi.
+# Пауза, якщо ознаки так і не з'явилось, — як і раніше, з останнього пінгу: час без людини не оплачується.
+_activity = {}  # id людини → {"t", "ip", "dev"}: останній запит з її сесії (будь-яка сторінка чи API)
+_router_seen = {}  # IP роутера/NAT → (MAC, коли востаннє відповів на стук presence_step)
+_wake = {}  # id зміни → коли надіслали push «прокинься»
+_kept = {}  # id зміни → (ознака, last_seen_at): що вже записали в журнал (не писати кожні 15 с)
+PUSH_WAKE_WAIT = 90  # с: стільки чекаємо пінгу після push «прокинься», перш ніж поставити паузу
+PUSH_WAKE_EVERY = 1800  # с: не частіше одного push «прокинься» на зміну
+ROUTER_FRESH = 180  # с: роутер відповідав не раніше — живий
+
+
+def nat_mac(conn, s):
+    """MAC роутера/NAT, за яким телефон зміни (спільний MAC), або None — телефон видно напряму."""
+    ip = s["last_seen_ip"]
+    if not ip:
+        return None
+    mac = s["mac"] or neighbour_mac(ip, cached_only=True) or (_router_seen.get(ip) or (None,))[0]
+    if not mac:
+        row = conn.execute("select mac from lan_devices where ip = ? order by last_seen desc limit 1", (ip,)).fetchone()
+        mac = row and row[0]
+    return mac if mac and (mac in shared_macs() or router_mac(conn, mac)) else None
+
+
+def router_alive(conn, ip, mac, t):
+    """Роутер/NAT на цьому IP щойно відповідав (стук presence_step, підтверджений запис таблиці сусідів чи пошук
+    пристроїв у мережі). Живий роутер ще не означає людину — лише що мережа за ним працює."""
+    seen = _router_seen.get(ip)
+    if seen and seen[0] == mac and t - seen[1] <= ROUTER_FRESH:
+        return True
+    if neighbour_mac(ip, cached_only=True) == mac and time.time() - _mac_cache["at"] <= ROUTER_FRESH:
+        return True
+    return bool(conn.execute("select 1 from lan_devices where mac = ? and ip = ? and last_seen >= ?", (mac, ip, t - ROUTER_FRESH)).fetchone())
+
+
+def note_activity(uid, ip, dev, t=None):
+    """Запит з сесії людини (кличе before_request): ознака присутності, якщо зміна мовчить."""
+    if not uid:
+        return
+    _activity[uid] = {"t": t or now(), "ip": ip, "dev": dev}
+    if len(_activity) > 5000:
+        _activity.clear()
+
+
+def _own_device(conn, s, dev):
+    """Запит з пристрою цієї зміни або з телефона цієї ж людини (а не з чужого ПК під її акаунтом)."""
+    if not dev:
+        return False
+    if s["device"] and dev == s["device"]:
+        return True
+    return bool(conn.execute("select 1 from device_history where user_id = ? and device_key = ? and phone = 1",
+                             (s["user_id"], dev)).fetchone())
+
+
+def _kept_log(conn, s, kind, details):
+    """Ознака втримала зміну — у журнал підключень, раз на ознаку за одну тишу."""
+    if _kept.get(s["id"]) == (kind, s["last_seen_at"]):
+        return
+    _kept[s["id"]] = (kind, s["last_seen_at"])
+    if len(_kept) > 5000:
+        _kept.clear()
+    log_clock(conn, s["user_id"], s["id"], "presence_kept", s["last_seen_ip"], s["location_id"], True, None, {"ознака": kind, **details})
+
+
+def presence_hold(conn, s, t, grace):
+    """Зміна s мовчить довше grace: чи є інша справжня ознака, що людина на точці. Повертає назву ознаки (зміну не
+    ставимо на паузу зараз) або None (ознак немає — пауза, як і раніше). Запит сторінки ще й зсуває last_seen_at."""
+    hm = lambda x: f"{datetime.fromtimestamp(x):%H:%M:%S}"  # noqa: E731
+    a = _activity.get(s["user_id"])
+    if a and a["t"] > s["last_seen_at"] and ip_in_location(conn, a["ip"], s["location_id"]) and _own_device(conn, s, a["dev"]):
+        conn.execute("update shifts set last_seen_at = ?, last_seen_ip = ? where id = ? and last_seen_at < ?",
+                     (a["t"], a["ip"], s["id"], a["t"]))
+        _kept_log(conn, s, "запит сторінки", {"запит о": hm(a["t"]), "IP": a["ip"]})
+        if t - a["t"] < grace:
+            return "запит сторінки"
+        s = {**dict(s), "last_seen_at": a["t"], "last_seen_ip": a["ip"]}
+    nat_grace = setting_int("nat_grace_minutes", conn) * 60
+    mac = nat_mac(conn, s) if nat_grace else None
+    if mac and t - s["last_seen_at"] < nat_grace:
+        if router_alive(conn, s["last_seen_ip"], mac, t):
+            _kept_log(conn, s, "роутер/NAT живий", {"роутер": mac, "останній запит з пристрою": hm(s["last_seen_at"]),
+                                                     "чекаємо до": hm(s["last_seen_at"] + nat_grace)})
+            return "роутер/NAT живий"
+    if sleepy_shift(s):
+        return None  # застосунок і так будить себе сам
+    import push
+    if not push.enabled() or not conn.execute("select 1 from push_subscriptions where user_id = ? limit 1", (s["user_id"],)).fetchone():
+        return None
+    sent = _wake.get(s["id"])
+    if sent and sent > s["last_seen_at"] and t - sent < PUSH_WAKE_WAIT:
+        return "push «прокинься»"  # чекаємо відповіді service worker
+    if not sent or t - sent >= PUSH_WAKE_EVERY:
+        _wake[s["id"]] = t
+        push.send(s["user_id"], "CrewHub: зміна триває", "Перевіряємо зв'язок з робочим Wi-Fi", "/me", conn=conn, extra={"wake": 1})
+        log_clock(conn, s["user_id"], s["id"], "presence_wake", s["last_seen_ip"], s["location_id"], True, None,
+                  {"тиша з": hm(s["last_seen_at"])})
+        return "push «прокинься»"
+    return None
+
+
+def on_duty(s):
+    """Керівник поставив галочку «Працівник на роботі»: зміна йде без перевірки зв'язку до confirmed_until."""
+    return bool(s) and "confirmed_until" in s.keys() and s["confirmed_until"] is not None
+
+
 def sweep(conn):
     """Фонова перевірка (кожні 15 с): втрата Wi-Fi, затягнута Wi-Fi пауза, забуті зміни."""
     t = now()
     grace = setting_int("wifi_grace_minutes", conn) * 60
     action = setting("wifi_loss_action", conn)
     changed = 0
+    # Галочка «Працівник на роботі» (17.22): зміна закривається рівно в кінець робочого часу, який підтвердив керівник
+    for s in conn.execute("select * from shifts where status != 'closed' and confirmed_until is not null and confirmed_until <= ?",
+                          (t,)).fetchall():
+        changed += 1
+        close_shift(conn, s["id"], s["confirmed_until"], "auto_close")
+        log_clock(conn, s["user_id"], s["id"], "auto_close", s["last_seen_ip"], s["location_id"], True, None,
+                  {"ended_at": s["confirmed_until"], "on_duty": True})
+        notify(conn, s["user_id"], "Зміну закрито автоматично",
+               f"Кінець робочого часу — {datetime.fromtimestamp(s['confirmed_until']):%H:%M} (на роботі — підтверджено керівником)")
     # Роутер не відповідає — впала мережа (17.17): як і без світла, телефони не можуть пінгувати. Нікого не ставимо на
     # паузу і не оновлюємо alive_at — коли мережа повернеться, цей час зарахується так само, як відключення світла
     if network_down():
@@ -2926,7 +3063,7 @@ def sweep(conn):
     after_end = setting_int("auto_close_minutes", conn) * 60
     keep = setting("offline_keeps_counting", conn) == "1"
     for s in conn.execute("select s.*, u.full_name from shifts s join users u on u.id = s.user_id"
-                          " where s.status = 'active' and s.last_seen_at < ?", (t - grace,)).fetchall():
+                          " where s.status = 'active' and s.last_seen_at < ? and s.confirmed_until is null", (t - grace,)).fetchall():
         if outage_end and t - outage_end < OUTAGE_GRACE and s["last_seen_at"] >= outage_end:
             continue  # світло щойно з'явилось: роутер вантажиться, телефони ще не в Wi-Fi — чекаємо
         if soft and s["last_seen_at"] >= t - soft_grace(soft):
@@ -2979,13 +3116,19 @@ def sweep(conn):
                       {"ended_at": end, "offline_keeps_counting": True})
             notify(conn, s["user_id"], "Зміну закрито автоматично", f"Кінець о {datetime.fromtimestamp(end):%H:%M}")
             continue
+        if presence_hold(conn, s, t, grace):
+            continue  # інша справжня ознака людини (запит сторінки, живий роутер за NAT, відповідь на push) — 17.22
         changed += 1
         if action == "close":
             close_shift(conn, s["id"], s["last_seen_at"], "wifi_lost")
             notify(conn, s["user_id"], "Зміну закрито", "Телефон відключився від робочого Wi-Fi")
             notify_staff(conn, "Зміну закрито: втрата Wi-Fi", s["full_name"])
         else:
-            start_wifi_pause(conn, s, s["last_seen_at"], "silence", s["last_seen_ip"], log=False)
+            # 'nat': телефон за NAT, пільговий час nat_grace вичерпано — пауза все одно з останнього пінгу, а закриття
+            # зміни рахується від кінця пільгового часу (інакше 45 хв тиші одразу закрили б зміну) — 17.22
+            nat_grace = setting_int("nat_grace_minutes", conn) * 60
+            held = nat_grace and t - s["last_seen_at"] >= nat_grace and nat_mac(conn, s)
+            start_wifi_pause(conn, s, s["last_seen_at"], "nat" if held else "silence", s["last_seen_ip"], log=False)
         log_clock(conn, s["user_id"], s["id"], "wifi_lost", s["last_seen_ip"], s["location_id"], False, None,
                   {"action": action})
     for b in conn.execute("select b.id, s.user_id, u.full_name from breaks b join shifts s on s.id = b.shift_id"
@@ -2997,7 +3140,8 @@ def sweep(conn):
     forgive = setting_int("silence_forgive_minutes", conn) * 60
     for b in conn.execute("select b.id, b.shift_id, b.started_at, b.reason, s.user_id, s.started_at as shift_start, s.last_seen_ip,"
                           " s.location_id, s.device, s.bg_ok from breaks b join shifts s on s.id = b.shift_id"
-                          " where b.kind = 'wifi_loss' and b.ended_at is null and s.status = 'paused' and b.started_at < ?",
+                          " where b.kind = 'wifi_loss' and b.ended_at is null and s.status = 'paused' and b.started_at < ?"
+                          " and s.confirmed_until is null",
                           (t - min(pause_limit, after_end),)).fetchall():
         ended, deadline = pause_deadline(conn, b, b["user_id"], b["shift_start"], outage_end, pause_limit, after_end, forgive)
         if t < deadline:
@@ -3021,7 +3165,8 @@ def sweep(conn):
             notify_staff(conn, "Збір дей-оффів закінчився", "Не обрали: " + ", ".join(m["full_name"] for m in missing)
                          + ". Поставте день самі чи «Розставити автоматично» — «Дей-оффи й обміни»", DAYOFF_ROLES)
     max_len = setting_int("max_shift_hours", conn) * 3600
-    for s in conn.execute("select * from shifts where status != 'closed' and started_at < ?", (t - max_len,)).fetchall():
+    for s in conn.execute("select * from shifts where status != 'closed' and started_at < ? and confirmed_until is null",
+                          (t - max_len,)).fetchall():
         changed += 1
         close_shift(conn, s["id"], s["last_seen_at"], "auto_max_length")
         notify(conn, s["user_id"], "Зміну закрито автоматично", "Подайте запит на редагування, якщо час неправильний")
@@ -3478,7 +3623,7 @@ def end_check_shifts(conn, t):
         return []
     out = []
     for s in conn.execute("select * from shifts where status != 'closed' and mac is not null and last_seen_ip is not null"
-                          " and last_seen_at < ?", (t - 60,)).fetchall():
+                          " and last_seen_at < ? and confirmed_until is null", (t - 60,)).fetchall():
         w = work_window(conn, s["user_id"], s["started_at"])
         if w and t >= w[1] and s["mac"] not in shared_macs():
             out.append({**dict(s), "checks": n, "window_end": w[1]})
@@ -3550,6 +3695,11 @@ def presence_step():
                 " and b.ended_at is null and b.kind = 'wifi_loss'))", (now() - PRESENCE_SILENT,))
                 if not (s["status"] == "paused" and sleepy_shift(s)) and s["mac"] not in shared_macs()]
             starters = [st for st in presence_starters(conn, now()) if st["mac"] not in shared_macs()]
+            # Телефони за другим роутером/NAT (17.22): самі телефони не видно, але стукаємо в роутер — чи живий він
+            # (ознака для presence_hold, лише разом із запитами з пристрою зміни)
+            nat_ips = {s["last_seen_ip"] for s in conn.execute(
+                "select * from shifts where status = 'active' and last_seen_ip is not null and last_seen_at < ? and confirmed_until is null",
+                (now() - PRESENCE_SILENT,)) if nat_mac(conn, s)}
             soft = setting_int("soft_check_minutes", conn) * 60
             if soft:
                 # М'який облік: активну зміну, що мовчить, перевіряємо не щопівхвилини, а раз на soft у випадковий момент.
@@ -3571,11 +3721,13 @@ def presence_step():
             conn.close()
     # Роутер (шлюз за замовчуванням) у мережі точки: не відповідає — впала мережа, а не пішли люди (17.17)
     gw = net_gateway()
-    if not cands and not starters and not pending and not blind and not ends and not (gw and _net["down_since"]):
+    if not cands and not starters and not pending and not blind and not ends and not nat_ips and not (gw and _net["down_since"]):
         return
     want = {}  # IP → MAC, які там шукаємо
     if gw:
         want[gw] = set()
+    for ip in nat_ips:
+        want.setdefault(ip, set())
     for x in cands:
         want.setdefault(x["last_seen_ip"], set()).add(x["mac"])
     for st in starters:
@@ -3619,6 +3771,9 @@ def presence_step():
     # телефон щойно отримав новий IP, а старий запис ще не застарів) (17.15)
     if gw:
         note_gateway(gw in seen)
+    for ip in nat_ips:
+        if ip in seen:
+            _router_seen[ip] = (seen[ip], now())
     note_mac_ips(seen)
     ips_of = {}
     for ip, mac in seen.items():
@@ -4239,10 +4394,10 @@ LOG_WORDS = {"reason": "причина", "not_on_work_network": "не з роб�
              "status": "статус не дозволяє", "action": "дія", "kind": "вид", "lunch": "обід", "rest": "пауза",
              "since": "з", "away_since": "вийшов о", "back": "повернувся о", "ended_at": "кінець",
              "ended_at_last_seen": "кінець за останнім пінгом", "slept_seconds": "спав, с", "seconds": "секунд",
-             "shifts": "змін", "pause": "пауза", "close": "закрито", "silence": "тиша", "left": "вийшов з Wi-Fi",
+             "shifts": "змін", "pause": "пауза", "close": "закрито", "silence": "тиша", "nat": "тиша за роутером (NAT)", "left": "вийшов з Wi-Fi",
              "break_end": "завершити перерву", "offline_keeps_counting": "рахувати без зв'язку",
              "from": "з", "to": "до", "outage": "сервер не працював", "battery_dead": "телефон розрядився",
-             "other_phone": "телефон іншої людини", "blocked": "не дозволено"}
+             "other_phone": "телефон іншої людини", "blocked": "не дозволено", "on_duty": "на роботі (підтверджено керівником)"}
 
 
 @app.template_filter("logdetails")
@@ -4401,6 +4556,10 @@ def _note_visit():
         return
     ip = client_ip()
     _visits[ip] = {"t": now(), "ua": (request.headers.get("User-Agent") or "")[:400], "uid": session.get("uid")}
+    # Будь-який запит з сесії людини — ознака присутності для зміни, що мовчить (17.22): код пристрою — застосунку з
+    # User-Agent або браузера, запам'ятований при вході
+    m = re.search(r"CrewHubDevice/([\w-]{6,64})", request.headers.get("User-Agent") or "")
+    note_activity(session.get("uid"), ip, ("app-" + m.group(1)) if m else session.get("dev"))
     if len(_visits) > VISITS_MAX:
         for k, _v in sorted(_visits.items(), key=lambda kv: kv[1]["t"])[:VISITS_MAX // 5]:
             _visits.pop(k, None)
@@ -4926,7 +5085,9 @@ def api_clock(action):
         conn = db()
         # Старий короткий код браузера → новий 128-бітний (17.21): історія, зміна, блок переносяться, сторінка
         # отримує новий код у відповіді ("device") і далі шле його. Старий код з іншої вкладки — той самий пристрій
-        sent = device_key(body.get("device_id"), alias=False)
+        # Пінг від service worker після push «прокинься» (17.22): localStorage там недоступний — код браузера з сесії
+        via_push = body.get("via") == "push"
+        sent = device_key(body.get("device_id") or (session.get("dev") if via_push else None), alias=False)
         key = migrate_device(conn, sent)
         if key != sent and session.get("dev") in (sent, None):
             session["dev"] = key
@@ -4937,6 +5098,9 @@ def api_clock(action):
         observe_mac(conn, current_user()["id"], key, clean_fp(body.get("fp")), client_ip())
         mac = client_mac(client_ip(), cached_only=True)
         res = clock_action(conn, current_user(), action, client_ip(), key, body.get("kind"), body)
+        if via_push and res.get("shift") and res.get("on_work_network"):
+            log_clock(conn, current_user()["id"], res["shift"]["id"], "presence_kept", client_ip(), res["shift"]["location_id"], True, key,
+                      {"ознака": "відповідь на push «прокинься»"})
         note_usage(conn, current_user()["id"], key, clean_fp(body.get("fp")), mac)
         if not mac and neighbour_mac(client_ip(), cached_only=True) not in shared_macs():
             want_mac(client_ip(), current_user()["id"], key)  # MAC ще не підтверджено — підтвердить фонова перевірка (17.15)
@@ -4974,6 +5138,7 @@ def me():
         ctx["today_closed"] = round(sum(shift_stats(conn, s)["earnings"] for s in closed), 2)
         month = payroll(conn, today.replace(day=1), today, u["id"])
         s = open_shift(conn, u["id"])
+        ctx["on_duty"] = s if on_duty(s) else None  # «на роботі — підтверджено керівником» (17.22)
         open_earn = shift_stats(conn, s)["earnings"] if s else 0
         ctx["month_closed"] = round((month[0]["total"] if month else 0) - open_earn, 2)
         ctx["week"] = hours_by_day(conn, u["id"])
@@ -5397,6 +5562,20 @@ def mac_conflicts(conn):
         " group by d.mac having count(distinct d.user_id) > 1") if r["mac"] not in shared_macs()]
 
 
+@app.post("/admin/security/clear")
+@login_required(admin=True)
+def admin_security_clear():
+    """«Очистити» в «Безпека сьогодні»: ховає поточні відмови й підозрілі події. Журнал підключень не чіпаємо —
+    лише позначка часу в meta, яку враховує dashboard_stats."""
+    with _lock:
+        conn = db()
+        meta_set(conn, "security_cleared_at", now() + 1)
+        audit(conn, current_user()["id"], "UPDATE", "meta", 0, None, {"безпека сьогодні": ["показано", "очищено"]})
+        conn.commit()
+    flash("«Безпека сьогодні» очищено (журнал підключень збережено)")
+    return redirect(_safe_back(url_for("admin", tab="live")))
+
+
 @app.post("/admin/devices/unblock/<int:bid>")
 @login_required(staff=True)
 def admin_device_unblock(bid):
@@ -5771,6 +5950,7 @@ def dashboard_stats(conn):
                  "month_total": round(sum(r["total"] for r in month), 2),
                  "month_hours": round(sum(r["hours"] for r in month), 1)}
         _stats_cache.update(at=time.time(), data=heavy)
+    start = max(start, parse_int(meta_get(conn, "security_cleared_at")) or 0)  # «Очистити» (17.22): раніше — не показуємо
     return {
         **heavy,
         # лічильники для значків — завжди свіжі (вони дешеві)
@@ -5827,6 +6007,13 @@ def _too_big(_e):
     return render_template("error.html"), 404
 
 
+@app.errorhandler(403)
+def _forbidden(_e):
+    if request.path.startswith("/api/") or request.is_json:
+        return jsonify({"ok": False, "error": "Немає доступу"}), 403
+    return render_template("error.html"), 403
+
+
 @app.errorhandler(500)
 def _server_error(e):
     # Помилка в одному запиті не валить сервер; людина бачить зрозумілий текст замість трасування
@@ -5869,6 +6056,7 @@ def _live_payload(conn):
             "device": shift_device(conn, s) if s else None, "start_ip": s["start_ip"] if s else None,
             "net_note": net_note(conn, s) if s else None,
             "close_note": pause_close_note(conn, s) if s and r["state"] == "wifi_lost" else None,
+            "on_duty_until": s["confirmed_until"] if s else None,  # галочка «на роботі» (17.22)
         })
     counts = {k: sum(1 for r in rows if r["state"] == k) for k in LIVE_STATES}
     return {"rows": out, "counts": counts, "stats": dashboard_stats(conn), "now": now()}
@@ -6017,6 +6205,9 @@ def admin():
     elif tab == "payroll":
         d_from, d_to = month_range(request.args.get("month"))
         ctx.update(nav=month_nav(d_from), month=d_from.strftime("%Y-%m"), rows=payroll(conn, d_from, d_to), d_from=d_from, d_to=d_to)
+    elif tab == "summary":
+        smonth, sloc = _summary_args()
+        ctx.update(srows=summary_rows(conn, smonth, sloc), smonth=smonth or "", sloc=sloc or "", smonths=summary_months(conn))
     elif tab == "settings":
         ctx["settings"] = {k: setting(k) for k in DEFAULT_SETTINGS}
         tok = os.environ.get("CREWHUB_WA_TOKEN") or meta_get(conn, "whatsapp_token")
@@ -6049,6 +6240,7 @@ def admin_employee(uid):
     temp = session.pop("temp_pw", None)
     return render_template("employee.html", u=u, temp_pw=temp[1] if temp and temp[0] == uid else None, locations=locations, today=date.today().isoformat(),
                            week=hours_by_day(conn, uid), open_shift=shift_stats(conn, open_s) if open_s else None,
+                           duty_default=on_duty_until(conn, uid, now()),
                            logs=conn.execute("select * from conn_log where user_id = ? order by id desc limit 15", (uid,)).fetchall(),
                            devices=conn.execute("select * from devices where user_id = ? order by id", (uid,)).fetchall(),
                            blocked_keys={r["device_key"] for r in blocked_rows(conn) if r["device_key"]},
@@ -6360,7 +6552,7 @@ def admin_shift_save():
     f = request.form
     uid = parse_int(f.get("user_id")) or abort(400)
     start, end = parse_dtinput(f.get("started_at")), parse_dtinput(f.get("ended_at"))
-    if not start or not end or end < start:
+    if not start or (end is not None and end < start):
         flash("Перевірте початок і кінець зміни")
         return redirect(url_for("admin_employee", uid=uid))
     if own_record_blocked(actor, uid):
@@ -6375,13 +6567,24 @@ def admin_shift_save():
             return redirect(url_for("admin_employee", uid=uid))
         if f.get("shift_id"):
             s = conn.execute("select * from shifts where id = ? and user_id = ?", (f["shift_id"], uid)).fetchone() or abort(404)
-            new = {"started_at": start, "ended_at": end, "hourly_rate": rate, "note": f.get("note") or s["note"]}
-            conn.execute("update breaks set ended_at = min(coalesce(ended_at, ?), ?) where shift_id = ?", (end, end, s["id"]))
-            conn.execute("update shifts set started_at = ?, ended_at = ?, hourly_rate = ?, note = ?, status = 'closed',"
-                         " close_reason = coalesce(close_reason, 'moderator'), is_edited = 1 where id = ?",
-                         (start, end, rate, new["note"], s["id"]))
+            if end is None and s["status"] == "closed":
+                flash("Перевірте початок і кінець зміни")
+                return redirect(url_for("admin_employee", uid=uid))
+            note = f.get("note") or s["note"]
+            new = {"started_at": start, "ended_at": end, "hourly_rate": rate, "note": note}
+            if end is not None:
+                conn.execute("update breaks set ended_at = min(coalesce(ended_at, ?), ?) where shift_id = ?", (end, end, s["id"]))
+                conn.execute("update shifts set started_at = ?, ended_at = ?, hourly_rate = ?, note = ?, status = 'closed',"
+                             " close_reason = coalesce(close_reason, 'moderator'), is_edited = 1 where id = ?",
+                             (start, end, rate, note, s["id"]))
+            else:
+                conn.execute("update shifts set started_at = ?, hourly_rate = ?, note = ?, is_edited = 1 where id = ?",
+                             (start, rate, note, s["id"]))
             audit(conn, actor["id"], "UPDATE", "shifts", s["id"], uid, diff(dict(s), new))
         else:
+            if end is None:
+                flash("Перевірте початок і кінець зміни")
+                return redirect(url_for("admin_employee", uid=uid))
             cur = conn.execute("insert into shifts(user_id, location_id, started_at, ended_at, status, close_reason, hourly_rate,"
                                " last_seen_at, is_edited, note) values (?, ?, ?, ?, 'closed', 'moderator', ?, ?, 1, ?)",
                                (uid, user["location_id"], start, end, rate, end, f.get("note")))
@@ -6390,6 +6593,91 @@ def admin_shift_save():
         conn.commit()
     flash("Зміну збережено")
     return redirect(url_for("admin_employee", uid=uid))
+
+
+def on_duty_until(conn, uid, t, raw=None):
+    """До котрої діє галочка «на роботі»: час «до котрої» з форми (ГГ:ХХ сьогодні; уже минув — завтра, нічна зміна)
+    або кінець робочого часу за графіком людини (work_window). None — графіка зараз немає і час не вказано."""
+    raw = (raw or "").strip()
+    if raw:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+        if not m or int(m[1]) > 23 or int(m[2]) > 59:
+            return None
+        d = datetime.fromtimestamp(t).replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
+        if d.timestamp() <= t:
+            d += timedelta(days=1)
+        return int(d.timestamp())
+    w = work_window(conn, uid, t)
+    return w[1] if w and w[1] > t else None
+
+
+@app.post("/admin/shift/on_duty")
+@login_required(staff=True)
+def admin_shift_on_duty():
+    """Галочка «Працівник на роботі» (17.22): поки стоїть, сервер не ставить зміну на паузу й не закриває через тишу чи
+    втрату Wi-Fi, а закриває рівно в кінець робочого часу. Зміни немає — відкриває її з галочкою. Зняти — звичайна логіка."""
+    actor = current_user()
+    f = request.form
+    uid = parse_int(f.get("user_id")) or abort(400)
+    back = redirect(_safe_back(url_for("admin_employee", uid=uid)))
+    if own_record_blocked(actor, uid):
+        flash(OWN_RECORD_MSG)
+        return back
+    on = f.get("on") == "1"
+    t = now()
+    hm = lambda x: f"{datetime.fromtimestamp(x):%H:%M}"  # noqa: E731
+    with _lock:
+        conn = db()
+        user = conn.execute("select * from users where id = ?", (uid,)).fetchone() or abort(404)
+        s = open_shift(conn, uid)
+        if not on:
+            if not on_duty(s):
+                return back
+            conn.execute("update shifts set confirmed_by = null, confirmed_at = null, confirmed_until = null,"
+                         " last_seen_at = max(last_seen_at, ?) where id = ?", (t, s["id"]))  # до цієї миті людина була на роботі
+            audit(conn, actor["id"], "UPDATE", "shifts", s["id"], uid, {"на роботі": [f"до {hm(s['confirmed_until'])}", None]})
+            log_clock(conn, uid, s["id"], "on_duty_unset", None, s["location_id"], True, None, {"керівник": actor["full_name"]})
+            conn.commit()
+            flash("Галочку «на роботі» знято: далі зміна йде за звичайними правилами Wi-Fi")
+            return back
+        until = on_duty_until(conn, uid, t, f.get("until"))
+        if until is None:
+            flash("На сьогодні графіка немає (чи робочий час уже скінчився) — вкажіть, до котрої людина на роботі")
+            return back
+        start = s["started_at"] if s else t
+        if until - start > setting_int("max_shift_hours", conn) * 3600:
+            flash(f"Зміна вийде довшою за {setting_int('max_shift_hours', conn)} год — перевірте час «до котрої»")
+            return back
+        if not s:
+            if user["status"] != "active":
+                flash("Статус працівника не дозволяє почати зміну")
+                return back
+            loc = user["location_id"] or (conn.execute("select id from locations where is_active = 1 order by id limit 1").fetchone() or [None])[0]
+            try:
+                cur = conn.execute("insert into shifts(user_id, location_id, started_at, hourly_rate, last_seen_at, note, is_edited)"
+                                   " values (?, ?, ?, ?, ?, ?, 1)", (uid, loc, t, user["hourly_rate"], t, "відкрив керівник: на роботі"))
+            except sqlite3.IntegrityError:  # зміну щойно відкрив інший запит
+                pass
+            else:
+                audit(conn, actor["id"], "INSERT", "shifts", cur.lastrowid, uid, {"started_at": [None, t], "на роботі": [None, f"до {hm(until)}"]})
+                log_clock(conn, uid, cur.lastrowid, "start", None, loc, True, None, {"керівник": actor["full_name"]})
+            s = open_shift(conn, uid)
+        # Пауза через Wi-Fi знімається: керівник підтверджує, що людина весь час на роботі (обід чи пауза лишаються)
+        gone = conn.execute("select started_at from breaks where shift_id = ? and kind = 'wifi_loss' and ended_at is null", (s["id"],)).fetchone()
+        conn.execute("delete from breaks where shift_id = ? and kind = 'wifi_loss' and ended_at is null", (s["id"],))
+        if gone and not conn.execute("select 1 from breaks where shift_id = ? and ended_at is null", (s["id"],)).fetchone():
+            conn.execute("update shifts set status = 'active' where id = ?", (s["id"],))
+        old = f"до {hm(s['confirmed_until'])}" if on_duty(s) else None
+        conn.execute("update shifts set confirmed_by = ?, confirmed_at = ?, confirmed_until = ?, power_lost_at = null where id = ?",
+                     (actor["id"], t, until, s["id"]))
+        audit(conn, actor["id"], "UPDATE", "shifts", s["id"], uid,
+              {"на роботі": [old, f"до {hm(until)}"], **({"пауза Wi-Fi з": [hm(gone[0]), None]} if gone else {})})
+        log_clock(conn, uid, s["id"], "on_duty_set", None, s["location_id"], True, None,
+                  {"керівник": actor["full_name"], "до": hm(until), **({"знято паузу Wi-Fi з": hm(gone[0])} if gone else {})})
+        notify(conn, uid, "Керівник підтвердив: ви на роботі", f"Зміна триває до {hm(until)} без перевірки Wi-Fi")
+        conn.commit()
+    flash(f"Позначено «на роботі» до {hm(until)}: зміна не стане на паузу і закриється сама о {hm(until)}")
+    return back
 
 
 @app.post("/admin/adjustment")
@@ -6866,6 +7154,64 @@ def admin_backup_download():
     audit(db(), current_user()["id"], "EXPORT", "backup", None, None, {"file": [None, os.path.basename(path)]})
     db().commit()
     return send_file(path, as_attachment=True, download_name=os.path.basename(path))
+
+
+def summary_months(conn):
+    """Усі місяці (від нового до старого), за які є зміни чи бонуси/штрафи."""
+    ms = set()
+    for (m,) in conn.execute("select distinct strftime('%Y-%m', started_at, 'unixepoch', 'localtime') from shifts"):
+        if m:
+            ms.add(m)
+    for (m,) in conn.execute("select distinct substr(day, 1, 7) from adjustments"):
+        if m and re.fullmatch(r"\d{4}-\d{2}", m):
+            ms.add(m)
+    return sorted(ms, reverse=True)
+
+
+def summary_rows(conn, month=None, loc=None):
+    """Зведення «місяць × точка»: зарплата (за години + дей-офф), бонуси, штрафи, разом. Точка — з картки працівника.
+    Для кожного місяця — рядки точок і підсумок (loc_id = 'all'). month/loc — фільтри (None = усі)."""
+    months = [month] if month else summary_months(conn)
+    names = {r["id"]: r["name"] for r in conn.execute("select id, name from locations")}
+    out = []
+    for m in months:
+        d_from, d_to = month_range(m)
+        acc = {}
+        for r in payroll(conn, d_from, d_to):
+            lid = r["user"]["location_id"]
+            a = acc.setdefault(lid, {"pay": 0.0, "bonuses": 0.0, "penalties": 0.0, "total": 0.0})
+            a["pay"] += r["earned"] + r["dayoff"]
+            a["bonuses"] += r["bonuses"]
+            a["penalties"] += r["penalties"]
+            a["total"] += r["total"]
+        for lid, a in sorted(acc.items(), key=lambda kv: names.get(kv[0], "я")):
+            if loc and lid != loc:
+                continue
+            out.append({"month": m, "loc_id": lid, "loc": names.get(lid, "Без точки"), **{k: round(v, 2) for k, v in a.items()}})
+        sel = [a for lid, a in acc.items() if not loc or lid == loc]
+        if sel:
+            out.append({"month": m, "loc_id": "all", "loc": "Разом", **{k: round(sum(a[k] for a in sel), 2) for k in ("pay", "bonuses", "penalties", "total")}})
+    return out
+
+
+def _summary_args():
+    month = request.args.get("month") or None
+    if month and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        month = None
+    return month, parse_int(request.args.get("loc"))
+
+
+@app.route("/admin/summary.csv")
+@login_required(staff=True)
+def admin_summary_csv():
+    month, loc = _summary_args()
+    buf = io.StringIO()
+    w = SafeCsv(buf)
+    w.writerow(["Місяць", "Точка", "Зарплата", "Бонуси", "Штрафи", "Разом"])
+    for r in summary_rows(db(), month, loc):
+        w.writerow([r["month"], r["loc"], r["pay"], r["bonuses"], r["penalties"], r["total"]])
+    return Response("﻿" + buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=summary.csv"})
 
 
 @app.route("/admin/payroll.csv")

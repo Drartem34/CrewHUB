@@ -301,7 +301,10 @@ class CrewHubTest(CrewHubBase):
     def test_month_dayoff_toggle(self):
         mod = self.login("moder", "moder123", core.app.test_client())
         ivan = self.sql("select id from users where username = 'ivan'")[0][0]
-        day = (date.today() + timedelta(days=7)).isoformat()
+        dd = date.today() + timedelta(days=7)
+        while dd.weekday() >= 5:  # дей-офф — лише в будні (17.22)
+            dd += timedelta(days=1)
+        day = dd.isoformat()
         # Клік по клітинці в режимі «Дей-офи» ставить дей-офф одразу (approved)
         r = mod.post("/schedule/dayoff", json={"user_id": ivan, "day": day}).get_json()
         self.assertTrue(r["ok"])
@@ -563,8 +566,11 @@ class CrewHubTest(CrewHubBase):
         self.assertEqual([r["state"] for r in rows if r["user"]["id"] == ivan], ["absent"])
         admin = self.login("admin", "admin123", client=core.app.test_client())
         olha = self.sql("select id from users where username = 'olha'")[0][0]
-        admin.post("/admin/absence", data={"user_id": olha, "type": "day_off", "starts_on": today})
-        self.assertEqual(tuple(self.sql("select status, ends_on from requests where user_id = ?", olha)[0]), ("approved", today))
+        dd = date.today()
+        while dd.weekday() >= 5:  # дей-офф — лише в будні (17.22)
+            dd -= timedelta(days=1)
+        admin.post("/admin/absence", data={"user_id": olha, "type": "day_off", "starts_on": dd.isoformat()})
+        self.assertEqual(tuple(self.sql("select status, ends_on from requests where user_id = ?", olha)[0]), ("approved", dd.isoformat()))
         self.assertFalse(self.sql("select 1 from schedule where user_id = ? and starts_at > ?", olha, core.now()))
         page = admin.get("/admin?tab=schedule&weekend=1").get_data(as_text=True)
         self.assertIn("a-day_off", page)
@@ -1081,7 +1087,10 @@ class CrewHubTest(CrewHubBase):
         self.assertIn("уже взяли", r.get_data(as_text=True))
         self.assertFalse(self.sql("select 1 from requests where user_id = ? and type = 'day_off'", olha))
         # другий дей-офф у тому ж місяці — ліміт 1 на місяць
-        other = (d.replace(day=1) if d.day > 1 else d.replace(day=2)).isoformat()
+        o = d.replace(day=1) if d.day > 1 else d.replace(day=2)
+        while o.weekday() >= 5 or o == d:
+            o += timedelta(days=1)
+        other = o.isoformat()
         r = admin.post("/admin/absence", data={"user_id": ivan, "type": "day_off", "starts_on": other}, follow_redirects=True)
         self.assertIn("на місяць", r.get_data(as_text=True))
         # ліміт налаштовується: 2 людини на день
