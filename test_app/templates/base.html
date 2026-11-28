@@ -43,7 +43,7 @@
     <nav class="nav">
       {% if staff %}
         <div class="nav-section">Керування</div>
-        {% for key, title, ic in [('live','Огляд','activity'),('employees','Працівники','users'),('requests','Запити','inbox'),('schedule','Графік','calendar'),('zones','Точки і Wi-Fi','wifi'),('logs','Підключення','shield'),('audit','Журнал редагувань','file'),('payroll','Зарплата','wallet'),('summary','Зведення по місяцях','trend')] %}
+        {% for key, title, ic in [('live','Огляд','activity'),('employees','Працівники','users'),('requests','Запити','inbox'),('schedule','Графік','calendar'),('zones','Точки і Wi-Fi','wifi'),('logs','Підключення','shield'),('audit','Журнал редагувань','file'),('payroll','Зарплата','wallet'),('summary','Зведення по місяцях','trend'),('offices','Інші офіси','users')] %}
         <a href="{{ url_for('admin', tab=key) }}" class="{{ 'on' if here == 'admin:' ~ key }}">{{ icon(ic) }}{{ title }}{% if key == 'requests' and pending_count %}<span class="badge">{{ pending_count }}</span>{% endif %}</a>
         {% endfor %}
         {% if me.role == 'admin' %}<a href="{{ url_for('admin', tab='settings') }}" class="{{ 'on' if here == 'admin:settings' }}">{{ icon('settings') }}Правила</a>{% endif %}

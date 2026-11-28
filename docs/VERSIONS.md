@@ -31,6 +31,7 @@ APK). APK усіх версій — у [`releases/`](../releases/README.md). Щ�
 | **v17.16** | 2026-10-28 | 2.3 | CrewHub_v17_16_full.zip | Безкоштовне підтвердження номера через Telegram-бота («Поділитися номером»). | [код](https://github.com/Drartem34/CrewHUB/tree/c111ff5) · [zip](https://github.com/Drartem34/CrewHUB/archive/c111ff5.zip) |
 | **v17.17** | 2026-11-07 | 2.4 | CrewHub_v17_17_full.zip | Зміни закриваються, коли люди пішли; роутер упав — час зараховано; дей-офи заявкою зі збором і авторозстановкою; графік списком на телефоні; застосунок 2.4 — тихі сповіщення, менше батареї. | [код](https://github.com/Drartem34/CrewHUB/tree/e105c8f) · [zip](https://github.com/Drartem34/CrewHUB/archive/e105c8f.zip) |
 | **v17.18** | 2026-11-07 | 2.4 | CrewHub_v17_18_full.zip | Шифрування (HTTPS) безкоштовно: DuckDNS + Let's Encrypt, без нічого на телефонах; адмін не в «Колегах». | [код](https://github.com/Drartem34/CrewHUB/tree/claude/laughing-tesla-r4ufbs) (гілка) |
+| **v17.23** | 2026-11-28 | 2.4 | — | Синхронізація між офісами: сервери обмінюються змінами (HMAC), вкладка «Інші офіси», `/health` → sync. | [код](https://github.com/Drartem34/CrewHUB/tree/claude/laughing-tesla-r4ufbs) (гілка) |
 | **v17.22** | 2026-11-28 | 2.4 | — | Дей-оффи лише в будні; «Очистити» в «Безпека сьогодні»; «Зведення по місяцях» (ЗП/бонуси/штрафи × точки, CSV). | [код](https://github.com/Drartem34/CrewHUB/tree/claude/laughing-tesla-r4ufbs) (гілка) |
 
 Застосунок — версія Android-застосунку в цій версії (`android/AndroidManifest.xml`). Ключ підпису в git

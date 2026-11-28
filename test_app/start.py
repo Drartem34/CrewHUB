@@ -13,7 +13,7 @@ from logging.handlers import RotatingFileHandler
 
 import settings_file
 from crewhub_core import (DATA_DIR, DB_PATH, LOG_DIR, app, check_db, get_local_ip, init_db, local_ips, migrate_legacy_data,
-                          start_backups, start_presence, start_sweeper, start_telegram)
+                          start_backups, start_presence, start_sweeper, start_sync, start_telegram)
 
 # Порт: змінна середовища → [server] port у settings.ini (папка даних) → 5000
 PORT = int(os.environ.get("CREWHUB_PORT") or settings_file.port() or settings_file.DEFAULT_PORT)
@@ -238,8 +238,13 @@ if __name__ == "__main__":
     print_status("Пошук пристроїв у мережі (фон)", True, "раз на 5 хв, вимикається в «Правилах»")
     start_presence()
     print_status("Телефони змін у Wi-Fi (фон)", True, "зміна в браузері не стає на паузу, коли телефон спить")
+    start_sync()
+    print_status("Синхронізація з іншими офісами (фон)", True, "якщо задано «Пов'язані офіси» в «Правилах»")
     start_telegram()
     print_status("Telegram-бот (фон)", True, "підтвердження номера — коли ввімкнено в «Правилах»")
+    if RICH:
+        requests_meter = tui.Requests()
+        tui.attach_request_counter(requests_meter)
     import tls
     tls.start()
     print_status("Шифрування HTTPS (фон)", tls.available(), "коли ввімкнено в «Правилах»" if tls.available() else "pip install cryptography cheroot",
@@ -265,8 +270,6 @@ if __name__ == "__main__":
     if RICH:
         console.print(tui.Text.assemble(("\n Сайт ", "dim"), (url, f"bold {tui.ACCENT}"), ("   вхід:", "dim"), (demo, ""), "\n"))
         time.sleep(1.5)
-        requests_meter = tui.Requests()
-        tui.attach_request_counter(requests_meter)
         dashboard = tui.Dashboard(url, INFO, requests_meter, log_path)
         dashboard.start()
         import atexit

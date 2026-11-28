@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_ui.html" import icon, avatar, person, state_pill, req_pill, empty, month_nav, bars, week_table, month_table, STATE_LABELS with context %}
-{% block title %}{{ {'live': 'Огляд', 'employees': 'Працівники', 'requests': 'Запити', 'schedule': 'Графік змін', 'zones': 'Точки і Wi-Fi', 'logs': 'Журнал підключень', 'audit': 'Журнал редагувань', 'payroll': 'Зарплата', 'summary': 'Зведення по місяцях', 'settings': 'Правила компанії'}[tab] }}{% endblock %}
+{% block title %}{{ {'live': 'Огляд', 'employees': 'Працівники', 'requests': 'Запити', 'schedule': 'Графік змін', 'zones': 'Точки і Wi-Fi', 'logs': 'Журнал підключень', 'audit': 'Журнал редагувань', 'payroll': 'Зарплата', 'summary': 'Зведення по місяцях', 'offices': 'Інші офіси', 'settings': 'Правила компанії'}[tab] }}{% endblock %}
 {% block actions %}
   {% if tab in ('employees', 'payroll') and me.role == 'admin' %}<button class="sm" data-dialog="rateDlg">{{ icon('wallet', 'sm') }}<span class="hide-mobile">Загальна ставка</span></button>{% endif %}
   {% if tab == 'employees' %}<button class="primary sm" data-dialog="newEmp">{{ icon('plus', 'sm') }}<span class="hide-mobile">Працівник</span></button>{% endif %}
@@ -223,6 +223,10 @@
     <span class="month-nav"><a class="btn icon-btn ghost" href="{{ url_for('admin', tab='schedule', view='month', month=mgrid.prev) }}">{{ icon('left') }}</a><span>{{ mgrid.title }}</span><a class="btn icon-btn ghost" href="{{ url_for('admin', tab='schedule', view='month', month=mgrid.next) }}">{{ icon('right') }}</a></span>
     <div class="row">
       <span class="view-switch"><a href="{{ url_for('admin', tab='schedule') }}">Тиждень</a><a class="on" href="{{ url_for('admin', tab='schedule', view='month') }}">Місяць</a></span>
+      <form method="post" action="{{ url_for('team_dayoff_bulk') }}" class="row" data-confirm="Поставити дей-оффи ВСІМ працівникам на обраний місяць (лише будні)?">
+        <input type="hidden" name="month" value="{{ mgrid.month }}">
+        <label class="small" style="display:flex;gap:4px;align-items:center">не більше<input name="per_day" type="number" min="0" max="1000" value="2" style="width:60px">на день</label>
+        <button class="sm primary">{{ icon('calendar', 'sm') }}Розставити дей-оффи всім</button></form>
       <form method="post" action="{{ url_for('schedule_fill') }}" data-confirm="Поставити всім стандартні зміни на всі робочі дні {{ mgrid.title|lower }}? Дні відсутності і вже заповнені не чіпаються.">
         <input type="hidden" name="month" value="{{ mgrid.month }}"><button class="sm primary">{{ icon('calendar', 'sm') }}Розставити робочі дні</button></form>
     </div>
@@ -236,6 +240,10 @@
     <div class="row">
       <span class="view-switch"><a class="on" href="{{ url_for('admin', tab='schedule') }}">Тиждень</a><a href="{{ url_for('admin', tab='schedule', view='month') }}">Місяць</a></span>
       <a class="btn sm" href="{{ url_for('admin', tab='schedule') }}">Сьогодні</a>
+      <form method="post" action="{{ url_for('team_dayoff_bulk') }}" class="row" data-confirm="Поставити дей-оффи ВСІМ працівникам на обраний місяць (лише будні)?">
+        <input type="month" name="month" title="Порожньо — поточний місяць (з 20-го — наступний)" style="width:150px">
+        <label class="small" style="display:flex;gap:4px;align-items:center">не більше<input name="per_day" type="number" min="0" max="1000" value="2" style="width:60px">на день</label>
+        <button class="sm primary">{{ icon('calendar', 'sm') }}Розставити дей-оффи всім</button></form>
       <button class="sm primary" data-dialog="absDlg">{{ icon('alert', 'sm') }}Позначити відсутність</button>
       <form method="post" action="{{ url_for('admin_schedule') }}" data-confirm="Скопіювати всі зміни з попереднього тижня на цей?">
         <input type="hidden" name="action" value="copy_week"><input type="hidden" name="week" value="{{ grid.days[0].iso }}">
@@ -462,6 +470,53 @@
     {% endfor %}
     </tbody>
   </table></div>
+</div>
+
+{% elif tab == 'offices' %}
+<div class="card">
+  <form method="get" action="{{ url_for('admin') }}" class="row" style="gap:8px;flex-wrap:wrap">
+    <input type="hidden" name="tab" value="offices">
+    <select name="office" onchange="this.form.submit()"><option value="">Усі офіси</option>{% for o in offices %}<option value="{{ o.origin }}" {{ 'selected' if o.origin == ooffice }}>{{ o.office }}</option>{% endfor %}</select>
+    <input type="month" name="month" value="{{ omonth }}" onchange="this.form.submit()">
+  </form>
+  <h3 style="margin-top:12px">Години за {{ omonth }} (лише перегляд)</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Офіс</th><th>Працівник</th><th class="num">Змін</th><th class="num">Годин</th><th class="num">Зарплата</th><th class="num">Бонуси</th><th class="num">Штрафи</th><th class="num">Разом</th></tr></thead>
+    <tbody>{% for r in opay %}<tr><td>{{ r.office }}</td><td>{{ r.user }}</td><td class="num">{{ r.shifts }}</td><td class="num">{{ r.hours }}</td><td class="num">{{ r.pay|money }}</td><td class="num">{{ r.bonuses|money }}</td><td class="num">{{ r.penalties|money }}</td><td class="num"><b>{{ r.total|money }}</b></td></tr>
+    {% else %}<tr><td colspan="8" class="muted">Даних з інших офісів немає</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <h3 style="margin-top:12px">Зведення по місяцях</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Місяць</th><th>Офіс</th><th>Точка</th><th class="num">Годин</th><th class="num">Зарплата</th><th class="num">Бонуси</th><th class="num">Штрафи</th><th class="num">Дей-оффів</th><th class="num">Разом</th></tr></thead>
+    <tbody>{% for r in omonthly %}<tr><td>{{ r.month }}</td><td>{{ r.office }}</td><td>{{ r.loc }}</td><td class="num">{{ r.hours }}</td><td class="num">{{ r.pay|money }}</td><td class="num">{{ r.bonuses|money }}</td><td class="num">{{ r.penalties|money }}</td><td class="num">{{ r.dayoffs }}</td><td class="num"><b>{{ r.total|money }}</b></td></tr>
+    {% else %}<tr><td colspan="9" class="muted">Даних немає</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <h3 style="margin-top:12px">Працівники інших офісів (без редагування)</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Офіс</th><th>ПІБ</th><th>Посада</th><th>Точка</th><th>Статус</th></tr></thead>
+    <tbody>{% for p in opeople %}<tr><td>{{ p.office }}</td><td>{{ p.full_name }}</td><td>{{ p.job_title or '' }}</td><td>{{ p.location or '' }}</td><td>{{ p.status }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">Немає</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <h3 style="margin-top:12px">Графік інших офісів</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Офіс</th><th>Працівник</th><th>Точка</th><th>З</th><th>До</th></tr></thead>
+    <tbody>{% for s in oschedule %}<tr><td>{{ s.office }}</td><td>{{ s.user }}</td><td>{{ s.location or '' }}</td><td>{{ s.starts_at|dt }}</td><td>{{ s.ends_at|dt }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">Немає</td></tr>{% endfor %}</tbody>
+  </table></div>
+</div>
+<div class="card">
+  <div class="card-head"><h3>Пов'язані офіси і статус синхронізації</h3></div>
+  {% for p in ostatus.peers %}<div class="small">{{ p.url }} — {% if p.error %}<b style="color:#c0392b">помилка: {{ p.error }}</b>{% elif p.ok_at %}востаннє {{ p.ok_at|dt }}{% else %}ще не було{% endif %} · у черзі: {{ p.queued }} · надіслано {{ p.pushed }}, отримано {{ p.pulled }}</div>{% else %}<div class="muted small">Офіси не задано</div>{% endfor %}
+  {% if me.role == 'admin' %}
+  <form method="post" action="{{ url_for('admin_sync_save') }}" style="margin-top:10px">
+    <div class="form-grid">
+      <div><label>Назва цього офісу</label><input name="office" value="{{ ocfg.office }}" maxlength="60"></div>
+      <div><label>Кожні N хв</label><input name="every" type="number" min="1" max="1440" value="{{ ocfg.every }}"></div>
+    </div>
+    <label>Адреси інших офісів (по одній на рядок; https://…)</label><textarea name="peers" rows="3">{{ ocfg.peers|join('\n') }}</textarea>
+    <label>Спільний секрет (однаковий у всіх офісів, від 12 символів; порожнє — не змінювати{% if ocfg.secret %}, зараз заданий{% endif %})</label><input name="secret" type="password" autocomplete="off">
+    <div class="row" style="gap:8px;margin-top:8px"><button class="btn primary sm">Зберегти</button><button class="btn sm" name="now" value="1">Зберегти і синхронізувати зараз</button></div>
+  </form>{% endif %}
 </div>
 
 {% elif tab == 'settings' %}

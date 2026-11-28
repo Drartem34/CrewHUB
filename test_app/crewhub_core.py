@@ -19,6 +19,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import sys
 import zipfile
 import threading
 import time
@@ -263,7 +264,7 @@ def setting_label(key):
 ROLES = {"employee": "Працівник", "teamlead": "Тімлід", "moderator": "Модератор", "admin": "Адміністратор"}
 STAFF_ROLES = ("moderator", "admin")                # повне керування (вкладки «Керування»)
 DAYOFF_ROLES = ("teamlead", "moderator", "admin")   # дають і редагують дей-оффи
-VERSION = "17.19"  # версія сервера — видно в «Правилах» і у вікні сервера (щоб знати, чи оновлення справді запустилось)
+VERSION = "17.23"  # версія сервера — видно в «Правилах» і у вікні сервера (щоб знати, чи оновлення справді запустилось)
 DAYOFF_PICK_DAYS = 3                                # стільки днів після дозволу людина може обрати день
 STATUSES = {"active": "Активний", "vacation": "У відпустці", "sick_leave": "На лікарняному", "dismissed": "Звільнений",
             "pending": "Чекає підтвердження"}
@@ -624,7 +625,8 @@ def init_db(seed=True):
     _blocked["at"] = 0.0
     conn = connect()
     conn.executescript(SCHEMA)
-    cols = [r[1] for r in conn.execute("pragma table_info(users)")]
+    SYNC.setup(conn)  # 17.23: журнал змін для інших офісів (тригери) і таблиця чужих записів
+    cols =[r[1] for r in conn.execute("pragma table_info(users)")]
     if "must_change_password" not in cols:  # база від попередньої версії
         conn.execute("alter table users add column must_change_password integer not null default 0")
     if "folder" not in cols:
@@ -992,6 +994,59 @@ def auto_dayoffs(conn, month_first, actor):
         notify(conn, u["id"], "Вам поставлено дей-офф", f"{x:%d.%m.%Y} — розставлено автоматично. Інший день — попросіть керівника")
         done.append((u["full_name"], x))
     return done, skipped
+
+
+def bulk_dayoffs(conn, month_first, actor, per_day):
+    """«Розставити дей-оффи всім на місяць»: кожному активному (не адміну) добирає дей-оффи до норми dayoff_per_month
+    лише в будні, не більше per_day людей на день (0 = без обмеження), рівномірно. Без work_window; дні відсутностей
+    людини пропускає; поточний місяць — від сьогодні. Повторний виклик не дублює. Повертає (done: {ім'я: [дні]}, short: [ім'я])."""
+    first, last = month_range(month_first.strftime("%Y-%m"))
+    days, d = [], max(first, date.today())
+    while d <= last:
+        if d.weekday() < 5:
+            days.append(d)
+        d += timedelta(days=1)
+    norm = setting_int("dayoff_per_month", conn) or 1
+    taken = {x: 0 for x in days}
+    for r in conn.execute("select starts_on, ends_on from requests where type = 'day_off' and status = 'approved'"
+                          " and starts_on <= ? and ends_on >= ?", (last.isoformat(), first.isoformat())):
+        a, b = parse_day(r[0]), parse_day(r[1])
+        if not a or not b:
+            continue
+        for x in days:
+            if a <= x <= b:
+                taken[x] += 1
+    done, short = {}, []
+    for u in conn.execute("select id, full_name from users where status = 'active' and role != 'admin' order by full_name").fetchall():
+        have = len(dayoff_days(conn, u["id"], first, last))
+        need = norm - have
+        if need <= 0:
+            continue
+        away = set()
+        for r in conn.execute("select starts_on, ends_on from requests where user_id = ? and status = 'approved' and type != 'day_off'"
+                              " and type in ('vacation', 'sick_leave') and starts_on <= ? and ends_on >= ?",
+                              (u["id"], last.isoformat(), first.isoformat())):
+            a, b = parse_day(r[0]), parse_day(r[1])
+            if a and b:
+                away |= {x for x in days if a <= x <= b}
+        mine = set(dayoff_days(conn, u["id"], first, last))
+        got = []
+        for _ in range(need):
+            cands = [x for x in days if x not in away and x not in mine and (not per_day or taken[x] < per_day)]
+            if not cands:
+                break
+            x = min(cands, key=lambda c: (taken[c], hashlib.md5(f"{u['id']}:{c}".encode()).hexdigest()))
+            set_dayoff(conn, u["id"], x.isoformat(), actor["id"], "розставлено адміном на місяць")
+            taken[x] += 1
+            mine.add(x)
+            got.append(x)
+        if got:
+            done[u["full_name"]] = sorted(got)
+            notify(conn, u["id"], "Вам поставлено дей-офф", ", ".join(f"{x:%d.%m.%Y}" for x in sorted(got))
+                   + " — розставлено адміном. Інший день — попросіть керівника")
+        if len(got) < need:
+            short.append(u["full_name"])
+    return done, short
 
 
 def grant_dayoff(conn, r, actor, comment=None):
@@ -3377,7 +3432,10 @@ def list_backups(manual=False):
 # /health і банер в адмінці показують, якщо котрийсь замовк чи падає (раніше помилка лише друкувалась у консоль).
 WORKERS = {}
 WORKER_NAMES = {"sweep": "Контроль Wi-Fi", "backup": "Автобекап", "people": "Особові папки", "config": "Файл settings.ini",
-                "lan": "Пристрої в мережі", "presence": "Телефони в Wi-Fi", "telegram": "Telegram-бот", "tls": "Шифрування (HTTPS)"}
+                "lan": "Пристрої в мережі", "presence": "Телефони в Wi-Fi", "telegram": "Telegram-бот", "tls": "Шифрування (HTTPS)",
+                "sync": "Синхронізація офісів"}
+import sync as _sync_mod  # noqa: E402
+SYNC = _sync_mod.Sync(sys.modules[__name__])
 
 
 def config_changed(conn):
@@ -3881,6 +3939,12 @@ def presence_starters(conn, t):
 
 def start_presence(interval=PRESENCE_EVERY):
     run_worker("presence", interval, presence_step)
+
+
+def start_sync(interval=30):
+    """Синхронізація з офісами (17.23, sync.py): раз на хвилину перевіряє, чи пора; порожній список офісів — нічого не робить.
+    Збій зв'язку не валить потік: помилка лежить у SYNC.state (адмінка, /health), зміни чекають у журналі."""
+    run_worker("sync", interval, lambda: SYNC.step())
 
 
 def sweep_step():
@@ -4481,6 +4545,8 @@ def _csrf_guard():
       3) для звичайних HTML-форм ще й перевіряємо токен session['csrf'].
     API застосунку (/api/*, JSON) токен не вимагає: фонова служба телефона не браузер і куку
     чужого сайту не підставить, а свій веб-клієнт шле запити лише зі свого ж Origin."""
+    if request.endpoint in ("sync_push", "sync_pull"):
+        return  # сервер-до-сервера (17.23): без куки й форм; захищено підписом HMAC, а не CSRF-токеном
     if "csrf" not in session and request.endpoint not in ("hello", "health", "static"):
         session["csrf"] = secrets.token_urlsafe(32)
     if not CSRF_ON or request.method in SAFE_METHODS:
@@ -5863,6 +5929,32 @@ def team_dayoff_auto():
     return redirect(url_for("me", tab="dayoffs"))
 
 
+@app.post("/team/dayoff/bulk")
+@login_required()
+def team_dayoff_bulk():
+    """«Розставити дей-оффи всім» на місяць (адмін): будні, не більше N людей на день, добирає до норми, не дублює."""
+    actor = current_user()
+    if actor["role"] != "admin":
+        abort(403)
+    month = parse_month(request.form.get("month") or "") if request.form.get("month") else None
+    try:
+        per_day = max(0, min(1000, int(request.form.get("per_day") or 2)))
+    except ValueError:
+        per_day = 2
+    today = date.today()
+    default = (today.replace(day=28) + timedelta(days=4)).replace(day=1) if today.day >= 20 else today.replace(day=1)
+    with _lock:
+        conn = db()
+        done, short = bulk_dayoffs(conn, month or default, actor, per_day)
+        conn.commit()
+    ndays = sum(len(v) for v in done.values())
+    msg = f"Дей-оффи розставлено: людей — {len(done)}, днів — {ndays}" if done else "Нікого розставляти: усі вже мають дей-офф у цьому місяці"
+    if short:
+        msg += ". Не вмістилось (немає вільних днів): " + ", ".join(short)
+    flash(msg)
+    return redirect(url_for("admin", tab="schedule"))
+
+
 @app.post("/me/request/<int:rid>/<action>")
 @login_required()
 def me_request_action(rid, action):
@@ -5994,9 +6086,78 @@ def health():
         return jsonify({"ok": False, "error": str(e)}), 503
     workers = {k: {"ok_at": int(w["ok_at"]), "error": w["error"]} for k, w in WORKERS.items()}
     problem = workers_problem()
+    # Інші офіси недоступні — не привід для 503 (локальна робота не страждає), але видно тут
+    sync = SYNC.status(db())
     if problem:
-        return jsonify({"ok": False, "error": problem, "workers": workers, "time": now()}), 503
-    return jsonify({"ok": True, "time": now(), "workers": workers})
+        return jsonify({"ok": False, "error": problem, "workers": workers, "sync": sync, "time": now()}), 503
+    return jsonify({"ok": True, "time": now(), "workers": workers, "sync": sync})
+
+
+def _sync_auth():
+    """Спільна перевірка підпису для /sync/*: повертає (відповідь-помилка, id відправника)."""
+    if request.content_length and request.content_length > _sync_mod.MAX_BODY:
+        return (jsonify({"ok": False, "error": "Завеликий запит"}), 413), None
+    body = request.get_data(cache=True)
+    bad = SYNC.verify(db(), request.method, _sync_mod.target_of(request), body, request.headers, client_ip())
+    if bad:
+        return (jsonify({"ok": False, "error": bad[1]}), bad[0]), None
+    return None, request.headers["X-Sync-Id"]
+
+
+@app.route("/sync/push", methods=["POST"])
+def sync_push():
+    """Інший офіс надсилає свої зміни (17.23). Лише з підписом; записує у foreign_records, свої дані не чіпає."""
+    err, sender = _sync_auth()
+    if err:
+        return err
+    try:
+        recs = (request.get_json(force=True, silent=True) or {}).get("records")
+    except AttributeError:
+        recs = None
+    if not isinstance(recs, list):
+        return jsonify({"ok": False, "error": "Немає records"}), 400
+    with _lock:
+        conn = db()
+        ok, skipped = SYNC.apply(conn, sender, recs)
+        conn.commit()
+    return jsonify({"ok": True, "accepted": ok, "skipped": skipped})
+
+
+@app.route("/sync/pull")
+def sync_pull():
+    """Інший офіс забирає наші зміни після курсора since (17.23)."""
+    err, _sender = _sync_auth()
+    if err:
+        return err
+    conn = db()
+    recs, cursor, more = SYNC.changes_since(conn, max(parse_int(request.args.get("since"), 0) or 0, 0))
+    return jsonify({"ok": True, "server_id": meta_get(conn, "server_id"), "records": recs, "cursor": cursor, "more": more})
+
+
+@app.route("/admin/sync", methods=["POST"])
+@login_required(admin=True)
+def admin_sync_save():
+    conn = db()
+    f = request.form
+    peers = [p for p in re.split(r"[\s,;]+", f.get("peers") or "") if p]
+    bad = [p for p in peers if not _sync_mod.url_allowed(p.rstrip("/"))]
+    if bad:
+        flash("Адреса має починатися з https:// (http — лише для локальної мережі): " + ", ".join(bad[:3]))
+        return redirect(url_for("admin", tab="offices"))
+    secret = (f.get("secret") or "").strip()
+    if secret and len(secret) < 12:
+        flash("Секрет має бути не коротший за 12 символів")
+        return redirect(url_for("admin", tab="offices"))
+    with _lock:
+        SYNC.save_conf(conn, secret=secret or None, peers=peers, every=parse_int(f.get("every"), 5) or 5, office=f.get("office") or "")
+        audit(conn, current_user()["id"], "UPDATE", "sync", None, None, {"peers": [None, len(peers)]})
+        conn.commit()
+    if f.get("now"):
+        threading.Thread(target=lambda: SYNC.step(force=True), daemon=True).start()
+        flash("Синхронізацію запущено")
+    else:
+        flash("Налаштування синхронізації збережено")
+    return redirect(url_for("admin", tab="offices"))
 
 
 @app.errorhandler(OverflowError)
@@ -6208,6 +6369,16 @@ def admin():
     elif tab == "summary":
         smonth, sloc = _summary_args()
         ctx.update(srows=summary_rows(conn, smonth, sloc), smonth=smonth or "", sloc=sloc or "", smonths=summary_months(conn))
+    elif tab == "offices":
+        om = request.args.get("month") or ""
+        om = om if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", om) else date.today().strftime("%Y-%m")
+        oo = request.args.get("office") or None
+        if oo and not re.fullmatch(r"[0-9a-f]{16}", oo):
+            oo = None
+        cfg = SYNC.conf(conn)
+        ctx.update(offices=SYNC.offices(conn), ooffice=oo or "", omonth=om, opay=SYNC.payroll(conn, om, oo),
+                   omonthly=SYNC.monthly(conn, oo), opeople=SYNC.people(conn, oo), oschedule=SYNC.schedule(conn, oo),
+                   ostatus=SYNC.status(conn), ocfg={"office": cfg["office"], "every": cfg["every"], "peers": cfg["peers"], "secret": bool(cfg["secret"])})
     elif tab == "settings":
         ctx["settings"] = {k: setting(k) for k in DEFAULT_SETTINGS}
         tok = os.environ.get("CREWHUB_WA_TOKEN") or meta_get(conn, "whatsapp_token")
